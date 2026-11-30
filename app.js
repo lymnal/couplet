@@ -599,7 +599,7 @@ function renderPresence() {
     orb.setAttribute("aria-label", orb.title);
   });
   const line = netDown
-    ? `you're ${me.name} ✦ offline — your play is saved here ⌁`
+    ? `you're ${me.name} ✦ offline — waiting for a connection ⌁`
     : partnerHere
       ? `you're ${me.name} ✦ ${partnerName()} is here with you ✨`
       : `you're ${me.name} ✦ waiting for ${partnerName()}…${lastSeenBit()}`;
