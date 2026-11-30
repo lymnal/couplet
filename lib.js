@@ -429,6 +429,33 @@ export function bookOfNightsText(rows, names) {
 export const QUEUE_MAX = 50;
 export const queueKey = (i) => i.id ?? `${i.at}|${i.fn}|${JSON.stringify(i.args)}`;
 export const enqueue = (q, item) => [...q, item].slice(-QUEUE_MAX);
+export const QUEUE_KEY = "couplet_queue";
+
+// The storage getter is lazy: private-mode browsers can throw on access to
+// localStorage itself. Online saves should never depend on phone storage.
+export async function persistRpc(send, fn, args, getStorage, onNetworkError) {
+  try {
+    const { error } = await send(fn, args);
+    if (error) throw error;
+    return "synced";
+  } catch (error) {
+    onNetworkError(error);
+  }
+  if (getStorage) {
+    try {
+      const storage = getStorage();
+      const pending = JSON.parse(storage.getItem(QUEUE_KEY) ?? "[]");
+      if (!Array.isArray(pending) || pending.length >= QUEUE_MAX) return "unsaved";
+      const id = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+      storage.setItem(QUEUE_KEY, JSON.stringify(enqueue(pending, { id, fn, args, at: Date.now() })));
+      return "queued";
+    } catch {
+      // Keep the editor available when the queue cannot be read or written.
+    }
+  }
+  return "unsaved";
+}
+
 export function settleQueue(current, succeededKeys) {
   const done = new Set(succeededKeys);
   return current.filter((i) => !done.has(queueKey(i)));

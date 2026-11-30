@@ -38,14 +38,14 @@ import {
   pickAttuneSpectrums,
   inkDealPool,
   duetStreakAfterWin,
-  QUEUE_MAX,
+  QUEUE_KEY,
   queueKey,
-  enqueue,
+  persistRpc,
   settleQueue,
   KEEPSAKE_MAX,
   randomRoom,
   serialRunner,
-} from "./lib.js?v=19";
+} from "./lib.js?v=20";
 
 const CFG = window.COUPLET_CONFIG;
 /* vendored UMD build (vendor/supabase.js, pinned 2.112.4) — a CDN module
@@ -54,7 +54,7 @@ const CFG = window.COUPLET_CONFIG;
 const { createClient } = window.supabase;
 const PUZZLES = window.TANGLE_PUZZLES;
 /* asset version — ./bump.sh keeps this in step with index.html and sw.js */
-const ASSET_VERSION = "19";
+const ASSET_VERSION = "20";
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
 
@@ -91,6 +91,7 @@ let allowedWords = null;
 let answerWords = null;
 let ritualData = [];
 let ritualEditing = false;
+let fourDraft = null;
 let photoData = null;
 let photoFetched = false;
 let suggestion = null;
@@ -598,7 +599,7 @@ function renderPresence() {
     orb.setAttribute("aria-label", orb.title);
   });
   const line = netDown
-    ? `you're ${me.name} ✦ offline — your play is saved here ⌁`
+    ? `you're ${me.name} ✦ offline — waiting for a connection ⌁`
     : partnerHere
       ? `you're ${me.name} ✦ ${partnerName()} is here with you ✨`
       : `you're ${me.name} ✦ waiting for ${partnerName()}…${lastSeenBit()}`;
@@ -1421,6 +1422,7 @@ function composeCard(prefill) {
   lead.textContent =
     FOUR_LEADS[hashStr("lead:" + todayKey()) % FOUR_LEADS.length];
   card.appendChild(lead);
+  const draftKey = JSON.stringify([room, todayKey(), me.slot]);
   const inputs = [];
   const hints = [
     "something small",
@@ -1439,7 +1441,10 @@ function composeCard(prefill) {
     inp.maxLength = 140;
     inp.placeholder = hints[i];
     inp.setAttribute("aria-label", `thing ${i + 1} — ${hints[i]}`);
-    if (prefill?.[i]) inp.value = prefill[i];
+    inp.value = (fourDraft?.key === draftKey ? fourDraft.items[i] : prefill?.[i]) ?? "";
+    inp.addEventListener("input", () => {
+      fourDraft = { key: draftKey, items: inputs.map((input) => input.value) };
+    });
     row.append(num, inp);
     card.appendChild(row);
     inputs.push(inp);
@@ -1451,7 +1456,8 @@ function composeCard(prefill) {
     const items = inputs.map((i) => i.value.trim());
     if (items.some((x) => !x)) return toast("it's called four things 😉");
     btn.disabled = true;
-    await saveFour(items);
+    const status = await saveFour(items);
+    if (status === "unsaved") btn.disabled = false;
   });
   card.appendChild(btn);
   return card;
@@ -1459,23 +1465,25 @@ function composeCard(prefill) {
 async function saveFour(items) {
   /* queued when offline: these are append-only per (day, slot), so replaying
      later is always safe — and losing tonight's four would actually hurt */
-  const ok = await rpc("save_four", {
+  const status = await rpc("save_four", {
     p_code: room,
     p_day: todayKey(),
     p_slot: me.slot,
     p_items: items,
   });
-  if (!ok) {
-    ritualEditing = false;
-    renderRitual();
-    return;
-  }
+  if (status === "unsaved") return status;
+  fourDraft = null;
   ritualEditing = false;
+  if (status === "queued") {
+    renderRitual();
+    return status;
+  }
   await fetchRitual();
   broadcast("ritual", { day: todayKey() });
   renderAll();
   const t = ritualMap()[todayKey()] ?? {};
   if (!(t.A && t.B)) toast(`sealed 🔒 waiting for ${partnerName()}`);
+  return status;
 }
 function renderRitual() {
   const wrap = $("#ritual-tonight");
@@ -2498,7 +2506,7 @@ function wire() {
       { p_code: room, p_kind: "photo" },
       { queue: false },
     );
-    if (!gone) return toast("couldn't remove it — check your signal");
+    if (gone !== "synced") return toast("couldn't remove it — check your signal");
     photoData = null;
     localStorage.removeItem(photoCacheKey());
     broadcast("photo", {});
@@ -2562,12 +2570,17 @@ function wire() {
   $("#note-cancel").addEventListener("click", () =>
     $("#note-modal").classList.add("hidden"),
   );
+  let pendingNote = null;
   $("#note-save").addEventListener("click", async () => {
     const t = $("#note-text").value.trim();
     if (!t) return;
-    $("#note-text").value = "";
-    $("#note-modal").classList.add("hidden");
-    const note = {
+    const input = $("#note-text");
+    const button = $("#note-save");
+    if (button.disabled) return;
+    button.disabled = true;
+    input.readOnly = true;
+    const sameDraft = pendingNote?.p_code === room && pendingNote.p_by === me.slot && pendingNote.p_body === t;
+    const note = sameDraft ? pendingNote : {
       p_code: room,
       p_id: crypto.randomUUID?.() ?? String(Math.random()).slice(2),
       p_by: me.slot,
@@ -2577,12 +2590,23 @@ function wire() {
       p_body: t,
       p_at: new Date().toISOString(),
     };
+    pendingNote = note;
+    const status = await rpc("save_note", note);
+    button.disabled = false;
+    input.readOnly = false;
+    if (status === "unsaved") {
+      input.focus();
+      return;
+    }
+    pendingNote = null;
+    input.value = "";
+    $("#note-modal").classList.add("hidden");
     noteRows = [
       ...noteRows,
       { id: note.p_id, by: me.slot, name: me.name, body: t, at: note.p_at },
     ];
     renderNotes();
-    if (await rpc("save_note", note)) {
+    if (status === "synced") {
       broadcast("note", {});
       toast("note pinned 💌");
     }
@@ -2857,7 +2881,6 @@ function forgetParlorLocally() {
   }
 }
 
-const QUEUE_KEY = "couplet_queue";
 const readQueue = () => {
   try {
     return JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "[]");
@@ -2865,36 +2888,16 @@ const readQueue = () => {
     return [];
   }
 };
-const writeQueue = (q) => {
-  try {
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(q.slice(-QUEUE_MAX)));
-  } catch {
-    /* storage full — dropping the queue beats bricking the app */
-  }
-};
-
-/* every durable write goes through here, so nothing is silently lost */
 async function rpc(fn, args, { queue = true } = {}) {
-  try {
-    const { error } = await supa.rpc(fn, args);
-    if (error) throw error;
-    reportOk();
-    return true;
-  } catch (err) {
-    reportError(`rpc:${fn}`, err);
-    if (queue) {
-      writeQueue(
-        enqueue(readQueue(), {
-          id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`,
-          fn,
-          args,
-          at: Date.now(),
-        }),
-      );
-      toast("saved on this phone — will sync when you're back online");
-    }
-    return false;
-  }
+  const status = await persistRpc(
+    (name, payload) => supa.rpc(name, payload), fn, args,
+    queue ? () => localStorage : null,
+    (err) => reportError(`rpc:${fn}`, err),
+  );
+  if (status === "synced") reportOk();
+  else if (status === "queued") toast("saved on this phone — will sync when you're back online");
+  else if (queue) toast("still unsaved — try again or copy your text", 6000);
+  return status;
 }
 
 /* one flushing pass at a time: the 'online' event and entering the parlor
@@ -2921,7 +2924,12 @@ const flushQueue = serialRunner(async () => {
     }
   }
   /* re-read: rpc() may have queued more while this loop was awaiting */
-  writeQueue(settleQueue(readQueue(), succeeded));
+  try {
+    const current = JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "[]");
+    localStorage.setItem(QUEUE_KEY, JSON.stringify(settleQueue(current, succeeded)));
+  } catch {
+    /* A future pass can safely retry these idempotent writes. */
+  }
   if (succeeded.length) {
     await Promise.all([fetchRitual(), fetchInklings()]);
     renderAll();
@@ -3055,16 +3063,16 @@ function inkCurrentIdx() {
 async function inkSave(fields) {
   /* queued when offline: coalesce-merged per (day, idx), so a late replay
      can't clobber a newer field */
-  const ok = await rpc("save_inkling", {
+  const status = await rpc("save_inkling", {
     p_code: room,
     p_day: state.inklings.day,
     ...fields,
   });
-  if (!ok) return false;
+  if (status !== "synced") return status;
   await fetchInklings();
   broadcast("ink", {});
   renderAll();
-  return true;
+  return status;
 }
 
 let inkSig = null;
@@ -3209,7 +3217,7 @@ function renderInklings() {
           p_subject: subject,
         };
         fields[meIsSubject ? "p_truth" : "p_guess"] = inkB64(v);
-        if (!(await inkSave(fields))) seal.disabled = false;
+        if (await inkSave(fields) === "unsaved") seal.disabled = false;
       });
       card.append(inp, seal);
     }
@@ -3246,7 +3254,8 @@ function renderInklings() {
     no.textContent = "not quite 😅";
     const judge = (match) => async () => {
       yes.disabled = no.disabled = true;
-      if (await inkSave({ p_idx: idx, p_match: match })) {
+      const status = await inkSave({ p_idx: idx, p_match: match });
+      if (status === "synced") {
         if (match) {
           celebrate();
           toast("you know each other 💛");
@@ -3257,7 +3266,7 @@ function renderInklings() {
             : `😅 close — it was "${inkPlain(row.truth)}"`,
           ms: 3600,
         });
-      } else yes.disabled = no.disabled = false;
+      } else if (status === "unsaved") yes.disabled = no.disabled = false;
     };
     yes.addEventListener("click", judge(true));
     no.addEventListener("click", judge(false));
