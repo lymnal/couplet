@@ -39,6 +39,8 @@ import {
   parlorReview,
   reviewShareCard,
   bookOfNightsText,
+  persistRpc,
+  QUEUE_KEY,
   QUEUE_MAX,
   queueKey,
   enqueue,
@@ -768,4 +770,33 @@ test("serialRunner re-runs even when the run fails", async () => {
   await tick();
   assert.equal(g.runs(), 2);
   g.gates[1].res();
+});
+
+test("a synced RPC never opens device storage", async () => {
+  const result = await persistRpc(async () => ({ error: null }), "save_note", {},
+    () => assert.fail("storage accessed"), () => assert.fail("network failure"));
+  assert.equal(result, "synced");
+});
+
+test("an offline note is queued only after storage accepts the full write", async () => {
+  const values = new Map();
+  const storage = { getItem: k => values.get(k), setItem: (k, v) => values.set(k, v) };
+  const args = { p_body: "keep this note", p_id: "n1" };
+  const send = async () => ({ error: new Error("offline") });
+  const save = getStorage => persistRpc(send, "save_note", args, getStorage, () => {});
+  assert.equal(await save(() => storage), "queued");
+  assert.deepEqual(JSON.parse(values.get(QUEUE_KEY))[0].args, args);
+  assert.equal(await save(() => ({ ...storage, setItem() { throw Error("quota"); } })), "unsaved");
+  assert.equal(await save(() => { throw Error("blocked"); }), "unsaved");
+  assert.equal(await save(null), "unsaved");
+  assert.equal(JSON.parse(values.get(QUEUE_KEY)).length, 1);
+});
+
+test("a full queue preserves previously confirmed offline saves", async () => {
+  const existing = JSON.stringify(Array.from({ length: QUEUE_MAX }, (_, n) => qItem(String(n))));
+  let wrote = false;
+  const result = await persistRpc(async () => { throw Error("offline"); }, "save_four", {},
+    () => ({ getItem: () => existing, setItem() { wrote = true; } }), () => {});
+  assert.equal(result, "unsaved");
+  assert.equal(wrote, false);
 });
